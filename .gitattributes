@@ -1,0 +1,11 @@
+* text=auto
+
+# bat 必须是 CRLF 才能在 Windows 下正常执行
+*.bat text eol=crlf
+
+# 二进制
+*.png binary
+*.webp binary
+*.ico binary
+*.a binary
+*.exe binary

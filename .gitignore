@@ -1,0 +1,24 @@
+# 构建产物
+build/
+*.exe
+*.o
+*.a
+libmfplay.a
+
+# 生成的文件
+src/icon.ico
+source.zip
+*.zip
+
+# 测试素材
+testvid/
+
+# 日志与系统垃圾
+*.log
+debug.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地授权临时文件
+.gh/
