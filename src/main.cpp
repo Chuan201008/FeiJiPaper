@@ -7,6 +7,9 @@
 #include "shellreg.h"
 #include "history.h"
 #include "ui.h"
+#include "mpkg/host.h"
+#include "mpkg/vscene.h"
+#include "mpkg/weather.h"
 #include <shellapi.h>
 #include <commdlg.h>
 #include <mfapi.h>
@@ -21,10 +24,13 @@
 #define ID_UNREGMENU  107
 #define ID_EXIT       108
 #define ID_UI         109
+#define ID_OPENMPKG   110
 
 #define TIMER_POLL    1
 #define TIMER_WATCH   2
 #define TIMER_EMBED   3
+#define TIMER_WEATHER 4
+#define TIMER_VSCENE  5
 
 static Settings   g_set;
 static Player     g_player;
@@ -32,11 +38,15 @@ static Wallpaper  g_wall;
 static Monitor    g_mon;
 static History    g_hist;
 static Ui         g_ui;
+static MpkgHost   g_mpkg;
+static MpkgVideoScene g_vscene;
 static HWND       g_main = nullptr;
 static HINSTANCE  g_inst = nullptr;
 static UINT       g_taskbarMsg = 0;
 static bool       g_manualPause = false;  // 手动暂停（托盘/界面）
 static bool       g_autoPause = false;    // 前台规则自动暂停
+static bool       g_isMpkg = false;       // 当前壁纸是否为 mpkg（合成型）
+static bool       g_isVScene = false;     // 当前壁纸是否为「视频纹理」型 mpkg
 static NOTIFYICONDATAW g_nid = {};
 
 // 桌面层（WorkerW）就绪状态与待恢复的壁纸
@@ -50,13 +60,19 @@ static int          g_pollTick = 0;
 // ---------------------------------------------------------------- 基础状态
 
 static void ApplyState() {
+    if (g_isMpkg) return;            // mpkg 是静态合成，暂停无意义（且本来就 0 CPU）
+    if (g_isVScene) {                // 视频纹理型 mpkg：仍然按规则暂停解码
+        g_vscene.Pause(g_manualPause || g_autoPause);
+        return;
+    }
     if (!g_player.IsOpen()) return;
     if (g_manualPause || g_autoPause) g_player.Pause();
     else g_player.Resume();
 }
 
 static void EvalForeground() {
-    if (!g_player.IsOpen()) return;
+    if (g_isMpkg) return;
+    if (!g_player.IsOpen() && !g_isVScene) return;
     bool na = !g_mon.Evaluate();
     if (na != g_autoPause) {
         DbgLog(L"AutoPause -> %d", na ? 1 : 0);
@@ -69,7 +85,9 @@ static void Relayout() {
     if (g_player.IsOpen() && g_wall.Host()) {
         SIZE s = g_player.DisplaySize();
         g_wall.Layout(g_player.VideoHwnd(), s.cx, s.cy, g_set.scaleMode);
+        g_player.UpdateVideo();
     }
+    if (g_isVScene) g_vscene.SetScaleMode(g_set.scaleMode);
 }
 
 static void RefreshUi() {
@@ -98,6 +116,7 @@ static void NotifyUser(const std::wstring& text, bool quiet) {
 // ---------------------------------------------------------------- 桌面层等待
 
 static void OnDesktopReady();
+static void StopWeatherTimer();
 
 static void StartDesktopWait() {
     if (!g_main) return;
@@ -153,6 +172,9 @@ static void OnDesktopReady() {
 static void RebuildEmbedding() {
     KillTimer(g_main, TIMER_WATCH);
     g_player.Close();
+    g_mpkg.Close();
+    g_isMpkg = false;
+    StopWeatherTimer();
     g_wall.Destroy();
     g_desktopReady = false;
     if (!g_set.lastVideo.empty()) {
@@ -164,6 +186,176 @@ static void RebuildEmbedding() {
 }
 
 // ---------------------------------------------------------------- 播放
+
+static bool EndsWithNoCase(const std::wstring& s, const wchar_t* suffix) {
+    size_t n = wcslen(suffix);
+    if (s.size() < n) return false;
+    return _wcsicmp(s.c_str() + (s.size() - n), suffix) == 0;
+}
+
+static std::string NarrowAscii(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    if (n) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static std::wstring WidenAscii(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    if (n) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static void OpenVideo(const std::wstring& path, bool quiet);
+
+static void StopWeatherTimer() {
+    if (g_main) KillTimer(g_main, TIMER_WEATHER);
+}
+
+static void StartWeatherTimer() {
+    if (!g_main) return;
+    StopWeatherTimer();
+    // 30 分钟一次；只在“随系统同步”且当前是 mpkg 时开启
+    SetTimer(g_main, TIMER_WEATHER, 30 * 60 * 1000, nullptr);
+}
+
+static std::wstring MapWeatherStateToValue(int state);
+
+static void FetchWeatherNow() {
+    if (!g_isMpkg || !g_mpkg.HasWeather()) return;
+    FetchWeatherAsync(g_main, g_set.city, g_set.ipAuto);
+}
+
+static void ApplyWeatherForOpen() {
+    if (!g_mpkg.HasWeather()) {
+        StopWeatherTimer();
+        return;
+    }
+    if (g_set.weatherMode == 1 && !g_set.weatherValue.empty()) {
+        g_mpkg.SetWeatherValue(NarrowAscii(g_set.weatherValue));
+        StopWeatherTimer();
+    } else if (g_set.weatherMode == 2) {
+        if (!g_set.weatherValue.empty()) g_mpkg.SetWeatherValue(NarrowAscii(g_set.weatherValue));
+        StartWeatherTimer();
+        FetchWeatherNow();
+    } else {
+        g_mpkg.UseWeatherDefault();
+        StopWeatherTimer();
+    }
+}
+
+static void ApplyTimeOverride() {
+    if (!g_isMpkg) return;
+    if (g_set.tsOverride) g_mpkg.SetTimeThresholds(g_set.tsM, g_set.tsD, g_set.tsS, g_set.tsN);
+    else g_mpkg.SetTimeThresholds(-1, -1, -1, -1);
+}
+
+static void OpenMpkg(const std::wstring& path, bool quiet) {
+    if (!g_desktopReady || !g_wall.Host()) {
+        g_pendingVideo = path;
+        g_pendingQuiet = quiet;
+        return;
+    }
+    if (!FileExists(path)) {
+        NotifyUser(L"mpkg 壁纸文件不存在或已被移动。", quiet);
+        if (quiet) {
+            g_set.lastVideo.clear();
+            SaveSettings(g_set);
+        }
+        RefreshUi();
+        return;
+    }
+
+    g_player.Close();
+    g_mpkg.Close();
+    g_vscene.Close();
+    KillTimer(g_main, TIMER_VSCENE);
+    g_isVScene = false;
+    StopWeatherTimer();
+
+    std::wstring video;
+    std::wstring cacheDir;
+    std::string perr;
+    MpkgKind kind = MpkgHost::Probe(path, &video, &cacheDir, &perr);
+    if (kind == MpkgKind::Failed) {
+        g_isMpkg = false;
+        g_wall.Show(false);
+        std::wstring msg = L"无法读取这个 mpkg 壁纸：";
+        msg += WidenAscii(perr);
+        NotifyUser(msg, quiet);
+        RefreshUi();
+        return;
+    }
+    if (kind == MpkgKind::VideoScene) {
+        // 「视频纹理」型 mpkg：内嵌 4 段分时视频，按小时切换
+        std::string oerr2;
+        if (!g_vscene.Open(cacheDir, g_wall.Host(), &oerr2)) {
+            g_isMpkg = false;
+            g_isVScene = false;
+            g_wall.Show(false);
+            std::wstring msg = L"mpkg 壁纸打开失败：";
+            msg += WidenAscii(oerr2);
+            NotifyUser(msg, quiet);
+            RefreshUi();
+            return;
+        }
+        g_isMpkg = false;
+        g_isVScene = true;
+        g_wall.Show(true);
+        g_vscene.ResizeToParent();
+        g_vscene.SetScaleMode(g_set.scaleMode);
+        g_vscene.Pause(g_manualPause || g_autoPause);
+        SetTimer(g_main, TIMER_VSCENE, 100, nullptr);
+        g_set.lastVideo = path;
+        g_set.paused = g_manualPause;
+        SaveSettings(g_set);
+        g_hist.Touch(path, 1);
+        g_hist.Save();
+        DbgLog(L"OpenMpkg(video-scene) ok: %s", path.c_str());
+        RefreshUi();
+        return;
+    }
+    if (kind == MpkgKind::Video) {
+        // type=video 的 mpkg：解出内嵌视频，交给现有播放器
+        OpenVideo(video, quiet);
+        if (g_player.IsOpen()) {
+            g_set.lastVideo = path;
+            SaveSettings(g_set);
+            g_hist.Touch(path, 1);
+            g_hist.Save();
+            RefreshUi();
+        }
+        return;
+    }
+
+    std::string oerr;
+    if (!g_mpkg.Open(path, g_wall.Host(), &oerr)) {
+        g_isMpkg = false;
+        g_wall.Show(false);
+        std::wstring msg = L"mpkg 壁纸打开失败：";
+        msg += WidenAscii(oerr);
+        NotifyUser(msg, quiet);
+        RefreshUi();
+        return;
+    }
+
+    g_isMpkg = true;
+    g_wall.Show(true);
+    g_mpkg.ResizeToParent();
+    ApplyTimeOverride();
+    ApplyWeatherForOpen();
+
+    g_set.lastVideo = path;
+    g_set.paused = g_manualPause;
+    SaveSettings(g_set);
+    g_hist.Touch(path, 1);
+    g_hist.Save();
+    DbgLog(L"OpenMpkg ok: %s", path.c_str());
+    RefreshUi();
+}
 
 static void OpenVideo(const std::wstring& path, bool quiet) {
     if (!g_desktopReady || !g_wall.Host()) {     // 桌面还没就绪，排队
@@ -181,6 +373,13 @@ static void OpenVideo(const std::wstring& path, bool quiet) {
         return;
     }
 
+    g_mpkg.Close();
+    g_vscene.Close();
+    KillTimer(g_main, TIMER_VSCENE);
+    g_isVScene = false;
+    g_isMpkg = false;
+    StopWeatherTimer();
+
     HRESULT hr = g_player.Open(path.c_str(), g_wall.Host(), g_main);
     DbgLog(L"OpenVideo: hr=0x%08X path=%s", (unsigned)hr, path.c_str());
     if (SUCCEEDED(hr)) {
@@ -189,7 +388,7 @@ static void OpenVideo(const std::wstring& path, bool quiet) {
         g_set.lastVideo = path;
         g_set.paused = g_manualPause;
         SaveSettings(g_set);                      // 每次成功设置都落盘
-        g_hist.Touch(path);
+        g_hist.Touch(path, 0);
         g_hist.Save();
         KillTimer(g_main, TIMER_WATCH);
         SetTimer(g_main, TIMER_WATCH, 5000, nullptr);   // 解码就绪看门狗
@@ -210,8 +409,13 @@ static void OpenVideo(const std::wstring& path, bool quiet) {
     }
 }
 
-static void RequestVideo(const std::wstring& path) {
-    if (g_desktopReady && g_wall.Host()) OpenVideo(path, false);
+static void OpenWallpaper(const std::wstring& path, bool quiet) {
+    if (EndsWithNoCase(path, L".mpkg")) OpenMpkg(path, quiet);
+    else OpenVideo(path, quiet);
+}
+
+static void RequestWallpaper(const std::wstring& path) {
+    if (g_desktopReady && g_wall.Host()) OpenWallpaper(path, false);
     else {
         g_pendingVideo = path;
         g_pendingQuiet = false;
@@ -220,7 +424,9 @@ static void RequestVideo(const std::wstring& path) {
 
 static void PickVideo() {
     wchar_t file[4096] = {};
-    wchar_t filter[] = L"视频文件\0*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg\0"
+    wchar_t filter[] = L"壁纸文件\0*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg;*.mpkg\0"
+                       L"视频文件\0*.mp4;*.mkv;*.avi;*.mov;*.wmv;*.flv;*.webm;*.m4v;*.mpg;*.mpeg\0"
+                       L"Wallpaper Engine 壁纸\0*.mpkg\0"
                        L"所有文件\0*.*\0";
     OPENFILENAMEW ofn = {sizeof(ofn)};
     ofn.hwndOwner = g_ui.IsVisible() ? GetForegroundWindow() : g_main;
@@ -228,8 +434,21 @@ static void PickVideo() {
     ofn.lpstrFile = file;
     ofn.nMaxFile = 4096;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle = L"选择视频作为桌面壁纸";
-    if (GetOpenFileNameW(&ofn)) RequestVideo(file);
+    ofn.lpstrTitle = L"选择壁纸（视频或 mpkg）";
+    if (GetOpenFileNameW(&ofn)) RequestWallpaper(file);
+}
+
+static void PickMpkg() {
+    wchar_t file[4096] = {};
+    wchar_t filter[] = L"Wallpaper Engine 壁纸\0*.mpkg\0所有文件\0*.*\0";
+    OPENFILENAMEW ofn = {sizeof(ofn)};
+    ofn.hwndOwner = g_ui.IsVisible() ? GetForegroundWindow() : g_main;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = 4096;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrTitle = L"导入 mpkg 壁纸";
+    if (GetOpenFileNameW(&ofn)) RequestWallpaper(file);
 }
 
 // ---------------------------------------------------------------- 状态操作
@@ -266,12 +485,12 @@ static void UiOpenHistory(size_t idx) {
     const std::wstring path = g_hist.Items()[idx].path;
     if (!FileExists(path)) {
         MessageBoxW(g_ui.IsVisible() ? GetForegroundWindow() : g_main,
-                    L"这个视频文件不存在或已被移动，无法设为壁纸。\n"
+                    L"这个壁纸文件不存在或已被移动，无法设为壁纸。\n"
                     L"记录已标记为「文件不存在」，可以右键删除它。",
                     L"低耗印画", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    RequestVideo(path);
+    RequestWallpaper(path);
 }
 
 static void UiDeleteHistory(size_t idx) {
@@ -300,6 +519,103 @@ static void UiSaveRect(int x, int y, int w, int h) {
     SaveUiRect(x, y, w, h);
 }
 
+// ---- mpkg 界面回调 ----
+static bool UiMpkgActive() { return g_isMpkg && g_mpkg.IsOpen(); }
+static bool UiMpkgHasWeather() { return g_isMpkg && g_mpkg.HasWeather(); }
+static int UiMpkgWeatherMode() { return g_set.weatherMode; }
+
+static std::wstring UiMpkgWeatherValue() {
+    if (!g_isMpkg) return g_set.weatherValue;
+    return WidenAscii(g_mpkg.Scene().GetUserProp(g_mpkg.WeatherProp()));
+}
+
+static std::wstring UiCity() { return g_set.city; }
+static bool UiIpAuto() { return g_set.ipAuto; }
+
+static void UiSetWeatherMode(int mode) {
+    if (mode < 0 || mode > 2) return;
+    g_set.weatherMode = mode;
+    SaveSettings(g_set);
+    if (g_isMpkg) ApplyWeatherForOpen();
+}
+
+static void UiSetWeatherValue(const std::wstring& value) {
+    g_set.weatherValue = value;
+    SaveSettings(g_set);
+    if (g_isMpkg && g_mpkg.HasWeather()) g_mpkg.SetWeatherValue(NarrowAscii(value));
+}
+
+static void UiSetCity(const std::wstring& city, bool ipAuto) {
+    g_set.city = city;
+    g_set.ipAuto = ipAuto;
+    SaveSettings(g_set);
+    if (g_isMpkg && g_set.weatherMode == 2) FetchWeatherNow();
+}
+
+static void UiSetTimeThresholds(bool useDefault, int m, int d, int s, int n) {
+    g_set.tsOverride = !useDefault;
+    if (!useDefault) {
+        g_set.tsM = m;
+        g_set.tsD = d;
+        g_set.tsS = s;
+        g_set.tsN = n;
+    }
+    SaveSettings(g_set);
+    ApplyTimeOverride();
+}
+
+static void UiTimeInfo(bool* useDefault, int* m, int* d, int* s, int* n) {
+    *useDefault = !g_set.tsOverride;
+    if (g_set.tsOverride || !g_isMpkg) {
+        *m = g_set.tsM;
+        *d = g_set.tsD;
+        *s = g_set.tsS;
+        *n = g_set.tsN;
+    } else {
+        const MpkgScene& sc = g_mpkg.Scene();
+        *m = sc.tsMorning;
+        *d = sc.tsDaytime;
+        *s = sc.tsSunset;
+        *n = sc.tsNight;
+    }
+}
+
+static int UiWeatherOptionCount() {
+    if (!g_isMpkg) return 0;
+    return (int)g_mpkg.WeatherOptions().size();
+}
+
+static bool UiWeatherOption(int index, std::wstring* value, std::wstring* label) {
+    if (!g_isMpkg) return false;
+    const auto opts = g_mpkg.WeatherOptions();
+    if (index < 0 || index >= (int)opts.size()) return false;
+    if (value) *value = WidenAscii(opts[index].first);
+    if (label) *label = WidenAscii(opts[index].second);
+    return true;
+}
+
+static std::wstring MapWeatherStateToValue(int state) {
+    const auto opts = g_mpkg.WeatherOptions();
+    if (opts.empty()) return std::wstring();
+    for (const auto& o : opts) {
+        std::wstring label = WidenAscii(o.second);
+        for (auto& c : label) c = (wchar_t)towlower(c);
+        auto has = [&](const wchar_t* k) { return label.find(k) != std::wstring::npos; };
+        bool match = false;
+        switch (state) {
+            case 0: match = has(L"晴") || has(L"sun") || has(L"clear"); break;
+            case 1: match = (has(L"雨") || has(L"rain")) && !has(L"暴") && !has(L"storm") && !has(L"雷"); break;
+            case 2: match = has(L"暴") || has(L"雷") || has(L"storm") || has(L"thunder"); break;
+            case 3: match = has(L"雪") || has(L"snow"); break;
+            case 4: match = has(L"雾") || has(L"霾") || has(L"fog") || has(L"mist"); break;
+            default: break;
+        }
+        if (match) return WidenAscii(o.first);
+    }
+    if (state >= 0 && state < (int)opts.size()) return WidenAscii(opts[state].first);
+    return std::wstring();
+}
+
 // ---------------------------------------------------------------- 托盘
 
 static void AddTray() {
@@ -325,6 +641,7 @@ static void ShowTrayMenu() {
     AppendMenuW(m, MF_STRING, ID_TOGGLE, g_manualPause ? L"继续播放" : L"暂停播放");
     AppendMenuW(m, MF_STRING, ID_UI, L"打开主界面");
     AppendMenuW(m, MF_STRING, ID_OPEN, L"更换壁纸…");
+    AppendMenuW(m, MF_STRING, ID_OPENMPKG, L"导入 mpkg 壁纸…");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_set.scaleMode == 0 ? MF_CHECKED : 0), ID_FIT, L"完整显示（黑边）");
     AppendMenuW(m, MF_STRING | (g_set.scaleMode == 1 ? MF_CHECKED : 0), ID_FILL, L"铺满裁剪");
@@ -371,8 +688,26 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         wchar_t* p = (wchar_t*)lp;
         if (p) {
             bool quiet = wp != 0;
-            OpenVideo(p, quiet);
+            OpenWallpaper(p, quiet);
             delete[] p;
+        }
+        return 0;
+    }
+    case WM_APP_WEATHER: {
+        WeatherResult* r = (WeatherResult*)lp;
+        if (r) {
+            if (!r->error.empty() || r->state < 0) {
+                DbgLog(L"weather: failed");
+            } else if (g_isMpkg && g_set.weatherMode == 2 && g_mpkg.HasWeather()) {
+                std::wstring val = MapWeatherStateToValue(r->state);
+                if (!val.empty()) {
+                    g_set.weatherValue = val;
+                    SaveSettings(g_set);
+                    g_mpkg.SetWeatherValue(NarrowAscii(val));
+                    DbgLog(L"weather: wmo=%d state=%d -> %s", r->wmo, r->state, val.c_str());
+                }
+            }
+            delete r;
         }
         return 0;
     }
@@ -394,6 +729,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else if (wp == TIMER_EMBED) {
             DesktopWaitTick(h);
+        } else if (wp == TIMER_WEATHER) {
+            if (g_isMpkg && g_set.weatherMode == 2) FetchWeatherNow();
+            else StopWeatherTimer();
+        } else if (wp == TIMER_VSCENE) {
+            if (g_isVScene) g_vscene.Tick();
+            else KillTimer(h, TIMER_VSCENE);
         }
         return 0;
     case WM_APP_MF_ERROR:
@@ -420,12 +761,15 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DISPLAYCHANGE:
         g_wall.ResizeToScreen();
         Relayout();
+        if (g_isMpkg) g_mpkg.ResizeToParent();
+        if (g_isVScene) g_vscene.ResizeToParent();
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case ID_TOGGLE: TogglePause(); break;
         case ID_UI: ShowUi(); break;
         case ID_OPEN: PickVideo(); break;
+        case ID_OPENMPKG: PickMpkg(); break;
         case ID_FIT:
             g_set.scaleMode = 0; SaveSettings(g_set); Relayout(); break;
         case ID_FILL:
@@ -447,8 +791,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(h, TIMER_POLL);
         KillTimer(h, TIMER_WATCH);
         KillTimer(h, TIMER_EMBED);
+        KillTimer(h, TIMER_WEATHER);
         g_mon.Stop();
         g_player.Close();
+        g_mpkg.Close();
         g_wall.Destroy();
         g_ui.Shutdown();
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
@@ -572,6 +918,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     UiCallbacks cb = {};
     cb.pickVideo = PickVideo;
+    cb.pickMpkg = PickMpkg;
     cb.togglePause = TogglePause;
     cb.setAutostart = SetAutoRecover;
     cb.openHistory = UiOpenHistory;
@@ -582,6 +929,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     cb.isAutostart = []() -> bool { return g_set.autostart; };
     cb.currentVideo = []() -> std::wstring { return g_set.lastVideo; };
     cb.saveRect = UiSaveRect;
+
+    cb.mpkgActive = UiMpkgActive;
+    cb.mpkgHasWeather = UiMpkgHasWeather;
+    cb.mpkgWeatherMode = UiMpkgWeatherMode;
+    cb.mpkgWeatherValue = UiMpkgWeatherValue;
+    cb.city = UiCity;
+    cb.ipAuto = UiIpAuto;
+    cb.setWeatherMode = UiSetWeatherMode;
+    cb.setWeatherValue = UiSetWeatherValue;
+    cb.setCity = UiSetCity;
+    cb.setTimeThresholds = UiSetTimeThresholds;
+    cb.timeInfo = UiTimeInfo;
+    cb.weatherOptionCount = UiWeatherOptionCount;
+    cb.weatherOption = UiWeatherOption;
     g_ui.Init(inst, cb, &g_hist);
 
     // ---- 决定要恢复的壁纸，然后等桌面就绪再嵌入 ----

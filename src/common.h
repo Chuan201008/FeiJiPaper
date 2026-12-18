@@ -22,6 +22,8 @@
 #define WM_APP_REEMBED   (WM_APP + 5)  // explorer 重启后重新嵌入
 #define WM_APP_SHOWUI    (WM_APP + 6)  // 打开主界面（无参数，可跨进程 PostMessage）
 #define WM_APP_VIDEOSIZE (WM_APP + 7)  // 视频尺寸就绪，重新布局
+#define WM_APP_WEATHER   (WM_APP + 8)  // lParam = WeatherResult*（接收方 delete）
+#define WM_APP_MPKGREADY (WM_APP + 9)  // mpkg 解包/解析完成
 
 template <class T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 

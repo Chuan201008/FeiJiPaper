@@ -5,6 +5,7 @@
 struct HistItem {
     std::wstring path;
     std::wstring time;   // yyyy-MM-dd HH:mm
+    int kind = 0;        // 0=视频 1=mpkg 壁纸
 };
 
 class History {
@@ -12,8 +13,8 @@ public:
     void Load(int maxItems);
     void Save();
     // 置顶 + 更新时间；同一路径（忽略大小写）不重复堆积；超出上限裁剪
-    void Touch(const std::wstring& path);
-    void Set(const std::wstring& path, const std::wstring& time);
+    void Touch(const std::wstring& path, int kind = 0);
+    void Set(const std::wstring& path, const std::wstring& time, int kind = 0);
     bool Remove(size_t index);
     void Clear();
     const std::vector<HistItem>& Items() const { return m_items; }

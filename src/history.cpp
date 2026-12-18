@@ -31,15 +31,17 @@ void History::Load(int maxItems) {
     if (n < 0) n = 0;
     if (n > 1000) n = 1000;
     for (int i = 0; i < n; i++) {
-        wchar_t kp[64], kt[64], buf[4096];
+        wchar_t kp[64], kt[64], kk[64], buf[4096];
         swprintf(kp, 64, L"item%d_path", i);
         swprintf(kt, 64, L"item%d_time", i);
+        swprintf(kk, 64, L"item%d_kind", i);
         GetPrivateProfileStringW(L"list", kp, L"", buf, 4096, ini.c_str());
         if (!buf[0]) continue;
         HistItem it;
         it.path = buf;
         GetPrivateProfileStringW(L"list", kt, L"", buf, 64, ini.c_str());
         it.time = buf;
+        it.kind = GetPrivateProfileIntW(L"list", kk, 0, ini.c_str());
         m_items.push_back(it);
     }
     Trim();
@@ -54,20 +56,24 @@ void History::Save() {
     swprintf(num, 32, L"%d", (int)m_items.size());
     WritePrivateProfileStringW(L"meta", L"count", num, ini.c_str());
     for (size_t i = 0; i < m_items.size(); i++) {
-        wchar_t kp[64], kt[64];
+        wchar_t kp[64], kt[64], kk[64];
         swprintf(kp, 64, L"item%d_path", (int)i);
         swprintf(kt, 64, L"item%d_time", (int)i);
+        swprintf(kk, 64, L"item%d_kind", (int)i);
         WritePrivateProfileStringW(L"list", kp, m_items[i].path.c_str(), ini.c_str());
         WritePrivateProfileStringW(L"list", kt, m_items[i].time.c_str(), ini.c_str());
+        wchar_t kbuf[16];
+        swprintf(kbuf, 16, L"%d", m_items[i].kind);
+        WritePrivateProfileStringW(L"list", kk, kbuf, ini.c_str());
     }
 }
 
-void History::Touch(const std::wstring& path) {
+void History::Touch(const std::wstring& path, int kind) {
     if (path.empty()) return;
-    Set(path, NowStamp());
+    Set(path, NowStamp(), kind);
 }
 
-void History::Set(const std::wstring& path, const std::wstring& time) {
+void History::Set(const std::wstring& path, const std::wstring& time, int kind) {
     if (path.empty()) return;
     for (size_t i = 0; i < m_items.size(); i++) {
         if (SamePath(m_items[i].path, path)) {
@@ -78,6 +84,7 @@ void History::Set(const std::wstring& path, const std::wstring& time) {
     HistItem it;
     it.path = path;
     it.time = time.empty() ? NowStamp() : time;
+    it.kind = kind;
     m_items.insert(m_items.begin(), it);
     Trim();
 }

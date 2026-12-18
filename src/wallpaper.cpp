@@ -124,6 +124,14 @@ void Wallpaper::Layout(HWND video, int vw, int vh, int mode) {
         int y = (sh - h) / 2;
         SetWindowPos(video, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
     }
+    if (getenv("FJP_TRACE")) {
+        RECT hr = {}, vr = {};
+        GetWindowRect(m_host, &hr);
+        GetWindowRect(video, &vr);
+        DbgLog(L"layout: mode=%d host=%d,%d %dx%d video=%d,%d %dx%d", mode,
+               (int)hr.left, (int)hr.top, (int)(hr.right - hr.left), (int)(hr.bottom - hr.top),
+               (int)vr.left, (int)vr.top, (int)(vr.right - vr.left), (int)(vr.bottom - vr.top));
+    }
     InvalidateRect(m_host, nullptr, FALSE);
 }
 

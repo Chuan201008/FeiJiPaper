@@ -2,6 +2,7 @@
 #include "player.h"
 #include "settings.h"
 #include <mfapi.h>
+#include <cstdint>
 
 static const wchar_t* kVideoWndClass = L"FJPVideoWnd";
 
@@ -60,8 +61,10 @@ void STDMETHODCALLTYPE Player::OnMediaPlayerEvent(MFP_EVENT_HEADER* hdr) {
         break;
     }
     case MFP_EVENT_TYPE_PLAYBACK_ENDED: {
-        // 静音循环：回到开头继续
+        // 静音循环：先 Stop 冲刷解码器再回卷。
+        // 直接 SetPosition 会保留旧的参考帧，4K 高码率片源上表现为回卷后整屏花屏数秒。
         if (m_mp && !m_closing) {
+            m_mp->Stop();
             PROPVARIANT v;
             PropVariantInit(&v);
             v.vt = VT_I8;
@@ -112,6 +115,11 @@ HRESULT Player::Open(const wchar_t* path, HWND videoParent, HWND notify) {
     m_paused = false;
     m_ready = false;
     return S_OK;
+}
+
+// 视频窗口尺寸变化后必须通知 EVR 重新计算画面位置，否则会一直沿用首帧的留边布局
+void Player::UpdateVideo() {
+    if (m_mp && m_ready) m_mp->UpdateVideo();
 }
 
 void Player::Close() {

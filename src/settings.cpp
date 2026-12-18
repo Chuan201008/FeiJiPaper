@@ -1,8 +1,35 @@
-// settings.cpp - 配置读写（用户配置目录，旧版 exe 同目录 settings.ini 自动迁移一次）
+// settings.cpp - 配置读写（用户配置目录，旧版配置自动迁移一次）
 #include "settings.h"
 #include <shlobj.h>
 #include <cstdio>
 #include <cstdarg>
+
+// 历史遗留的配置目录（按迁移优先级排列）
+static std::vector<std::wstring> LegacyDirs() {
+    std::vector<std::wstring> v;
+    wchar_t buf[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) {
+        std::wstring base = buf;
+        v.push_back(base + L"\\FeiJiPaper\\");      // v1.2 及之前
+        v.push_back(base + L"\\VideoWallpaper\\");  // 更早的名字
+    }
+    return v;
+}
+
+// 迁移旧配置：只复制 config.ini / history.ini，旧文件保留；任何失败都静默忽略
+static void MigrateLegacyConfig(const std::wstring& dir) {
+    if (FileExists(dir + L"config.ini")) return;
+    for (const auto& old : LegacyDirs()) {
+        if (old == dir) continue;
+        bool hasCfg = FileExists(old + L"config.ini");
+        bool hasHist = FileExists(old + L"history.ini");
+        if (!hasCfg && !hasHist) continue;
+        if (hasCfg) CopyFileW((old + L"config.ini").c_str(), (dir + L"config.ini").c_str(), FALSE);
+        if (hasHist && !FileExists(dir + L"history.ini"))
+            CopyFileW((old + L"history.ini").c_str(), (dir + L"history.ini").c_str(), FALSE);
+        break;
+    }
+}
 
 std::wstring ConfigDir() {
     static std::wstring dir;
@@ -10,26 +37,26 @@ std::wstring ConfigDir() {
     wchar_t buf[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0, buf))) {
         std::wstring d = buf;
-        d += L"\\FeiJiPaper\\";
+        d += L"\\低耗印画\\";
         CreateDirectoryW(d.c_str(), nullptr);
+        if (GetFileAttributesW(d.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            dir = ExeDir() + L"\\";   // 目录建不出来（权限异常）→ 回退程序目录，别崩
+            return dir;
+        }
+        MigrateLegacyConfig(d);
         dir = d;
     } else {
-        dir = ExeDir() + L"\\";   // 极端情况回退到程序目录
+        dir = ExeDir() + L"\\";
     }
     return dir;
 }
 
 std::wstring LegacyConfigDir() {
-    static std::wstring dir;
-    if (!dir.empty()) return dir;
-    wchar_t buf[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, buf))) {
-        std::wstring d = buf;
-        d += L"\\VideoWallpaper\\";        // 旧名字的配置目录，仅用于一次性迁移
+    for (const auto& d : LegacyDirs()) {
         DWORD a = GetFileAttributesW(d.c_str());
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) dir = d;
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) return d;
     }
-    return dir;
+    return std::wstring();
 }
 
 std::wstring ConfigPath()  { return ConfigDir() + L"config.ini"; }
@@ -78,6 +105,24 @@ Settings LoadSettings() {
     if (s.uiW < 560) s.uiW = 560;
     if (s.uiH < 380) s.uiH = 380;
 
+    // ---- mpkg ----
+    s.weatherMode = GetPrivateProfileIntW(L"mpkg", L"weather_mode", 0, src.c_str());
+    if (s.weatherMode < 0 || s.weatherMode > 2) s.weatherMode = 0;
+    GetPrivateProfileStringW(L"mpkg", L"weather_value", L"", buf, 4096, src.c_str());
+    s.weatherValue = buf;
+    GetPrivateProfileStringW(L"mpkg", L"city", L"", buf, 4096, src.c_str());
+    s.city = buf;
+    s.ipAuto = GetPrivateProfileIntW(L"mpkg", L"ip_auto", 0, src.c_str()) ? true : false;
+    s.tsOverride = GetPrivateProfileIntW(L"mpkg", L"ts_override", 0, src.c_str()) ? true : false;
+    s.tsM = GetPrivateProfileIntW(L"mpkg", L"ts_morning", 330, src.c_str());
+    s.tsD = GetPrivateProfileIntW(L"mpkg", L"ts_daytime", 450, src.c_str());
+    s.tsS = GetPrivateProfileIntW(L"mpkg", L"ts_sunset", 1050, src.c_str());
+    s.tsN = GetPrivateProfileIntW(L"mpkg", L"ts_night", 1140, src.c_str());
+    if (s.tsM < 0 || s.tsM > 1439) s.tsM = 330;
+    if (s.tsD < 0 || s.tsD > 1439) s.tsD = 450;
+    if (s.tsS < 0 || s.tsS > 1439) s.tsS = 1050;
+    if (s.tsN < 0 || s.tsN > 1439) s.tsN = 1140;
+
     if (!FileExists(ini)) SaveSettings(s);  // 首次运行生成默认配置
     return s;
 }
@@ -108,6 +153,18 @@ void SaveSettings(const Settings& s) {
     WritePrivateProfileStringW(L"startup", L"autostart", s.autostart ? L"1" : L"0", ini.c_str());
     swprintf(num, 32, L"%d", s.histMax);
     WritePrivateProfileStringW(L"history", L"max", num, ini.c_str());
+
+    // ---- mpkg ----
+    swprintf(num, 32, L"%d", s.weatherMode);
+    WritePrivateProfileStringW(L"mpkg", L"weather_mode", num, ini.c_str());
+    WritePrivateProfileStringW(L"mpkg", L"weather_value", s.weatherValue.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"mpkg", L"city", s.city.c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"mpkg", L"ip_auto", s.ipAuto ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"mpkg", L"ts_override", s.tsOverride ? L"1" : L"0", ini.c_str());
+    swprintf(num, 32, L"%d", s.tsM); WritePrivateProfileStringW(L"mpkg", L"ts_morning", num, ini.c_str());
+    swprintf(num, 32, L"%d", s.tsD); WritePrivateProfileStringW(L"mpkg", L"ts_daytime", num, ini.c_str());
+    swprintf(num, 32, L"%d", s.tsS); WritePrivateProfileStringW(L"mpkg", L"ts_sunset", num, ini.c_str());
+    swprintf(num, 32, L"%d", s.tsN); WritePrivateProfileStringW(L"mpkg", L"ts_night", num, ini.c_str());
 }
 
 void SaveUiRect(int x, int y, int w, int h) {

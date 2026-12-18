@@ -11,6 +11,7 @@ public:
     void Close();
     void Pause();
     void Resume();
+    void UpdateVideo();   // 视频窗口改变尺寸后让 EVR 重算画面位置
     bool IsOpen()  const { return m_open; }
     bool IsReady() const { return m_ready; }
     HWND VideoHwnd() const { return m_video; }
